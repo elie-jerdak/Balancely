@@ -9,6 +9,10 @@ builder.Services.AddHostedService<ExperimentSessionCleanupService>();
 
 // Experiment execution.
 builder.Services.AddSingleton<ExperimentExecutionService>();
+
+builder.Services.AddHostedService(
+    serviceProvider =>
+        serviceProvider.GetRequiredService<ExperimentExecutionService>());
 builder.Services.AddSingleton<DockerEngineClient>();
 builder.Services.AddHealthChecks();
 
@@ -57,59 +61,106 @@ app.MapGet(
 // Start an experiment for this visitor.
 app.MapPost(
     "/api/experiments/start",
-    (
+    async (
         HttpContext context,
         ExperimentSessionStore sessionStore,
-        ExperimentExecutionService executionService) =>
+        ExperimentExecutionService executionService,
+        CancellationToken cancellationToken) =>
     {
         var session = GetSession(context, sessionStore);
 
-        var started = executionService.TryStart(session);
-
-        if (!started)
+        try
         {
-            return Results.Conflict(new
+            var result = await executionService.StartAsync(
+                session,
+                cancellationToken);
+
+            return result switch
             {
-                message = "An experiment is already running for this session.",
-                status = session.Status
-            });
-        }
+                ExperimentStartResult.Started => Results.Ok(new
+                {
+                    message = "Experiment started.",
+                    sessionId = session.Id,
+                    status = session.Status
+                }),
 
-        return Results.Ok(new
+                ExperimentStartResult.AlreadyRunning => Results.Conflict(new
+                {
+                    message = "An experiment is already running for this session.",
+                    status = session.Status
+                }),
+
+                ExperimentStartResult.CapacityReached => Results.Json(
+                    new
+                    {
+                        message = "All experiment slots are currently occupied.",
+                        status = session.Status
+                    },
+                    statusCode: StatusCodes.Status429TooManyRequests),
+
+                _ => Results.Problem(
+                    title: "Unexpected experiment start result.")
+            };
+        }
+        catch (Exception exception)
         {
-            message = "Experiment started.",
-            sessionId = session.Id,
-            status = session.Status
-        });
+            app.Logger.LogError(
+                exception,
+                "Failed to start experiment for session {SessionId}.",
+                session.Id);
+
+            return Results.Problem(
+                title: "Could not start experiment.",
+                detail: exception.Message,
+                statusCode: StatusCodes.Status500InternalServerError);
+        }
     });
 
 // Stop this visitor's experiment.
 app.MapPost(
     "/api/experiments/stop",
-    (
+    async (
         HttpContext context,
         ExperimentSessionStore sessionStore,
-        ExperimentExecutionService executionService) =>
+        ExperimentExecutionService executionService,
+        CancellationToken cancellationToken) =>
     {
         var session = GetSession(context, sessionStore);
 
-        var stopped = executionService.TryStop(session);
-
-        if (!stopped)
+        try
         {
-            return Results.Conflict(new
+            var stopped = await executionService.StopAsync(
+                session,
+                cancellationToken);
+
+            if (!stopped)
             {
-                message = "There is no running experiment for this session.",
+                return Results.Conflict(new
+                {
+                    message = "There is no running experiment for this session.",
+                    status = session.Status
+                });
+            }
+
+            return Results.Ok(new
+            {
+                message = "Experiment stopped.",
+                sessionId = session.Id,
                 status = session.Status
             });
         }
-
-        return Results.Ok(new
+        catch (Exception exception)
         {
-            message = "Experiment stopped.",
-            sessionId = session.Id,
-            status = session.Status
-        });
+            app.Logger.LogError(
+                exception,
+                "Failed to stop experiment for session {SessionId}.",
+                session.Id);
+
+            return Results.Problem(
+                title: "Could not stop experiment.",
+                detail: exception.Message,
+                statusCode: StatusCodes.Status500InternalServerError);
+        }
     });
 
 // Verify Docker Engine connectivity.

@@ -1,6 +1,7 @@
 
-using System.Net.Sockets;
+using System.Net;
 using System.Net.Http.Json;
+using System.Net.Sockets;
 using System.Text.Json;
 
 namespace Balancely.ExperimentManager.Services;
@@ -10,6 +11,11 @@ public sealed record DockerEngineInfo(
     string ApiVersion,
     string OperatingSystem,
     string Architecture);
+
+public sealed record DockerContainerInfo(
+    string Id,
+    string State,
+    IReadOnlyList<string> Names);
 
 public sealed class DockerEngineClient : IDisposable
 {
@@ -89,6 +95,64 @@ public sealed class DockerEngineClient : IDisposable
             Architecture: root.GetProperty("Arch").GetString()!);
     }
 
+
+    public async Task<IReadOnlyList<DockerContainerInfo>>
+        ListBalancelyLoadTestContainersAsync(
+            CancellationToken cancellationToken = default)
+    {
+        var filters = JsonSerializer.Serialize(new
+        {
+            label = new[]
+            {
+            "app=balancely",
+            "purpose=load-test"
+        }
+        });
+
+        var url =
+            $"/containers/json?all=1&filters={Uri.EscapeDataString(filters)}";
+
+        using var response = await _httpClient.GetAsync(
+            url,
+            cancellationToken);
+
+        await EnsureSuccessAsync(response, cancellationToken);
+
+        await using var stream = await response.Content
+            .ReadAsStreamAsync(cancellationToken);
+
+        using var document = await JsonDocument.ParseAsync(
+            stream,
+            cancellationToken: cancellationToken);
+
+        var containers = new List<DockerContainerInfo>();
+
+        foreach (var element in document.RootElement.EnumerateArray())
+        {
+            var id = element.GetProperty("Id").GetString();
+
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                continue;
+            }
+
+            var state = element.GetProperty("State").GetString() ?? "unknown";
+
+            var names = element.GetProperty("Names")
+                .EnumerateArray()
+                .Select(name => name.GetString() ?? string.Empty)
+                .ToArray();
+
+            containers.Add(new DockerContainerInfo(
+                id,
+                state,
+                names));
+        }
+
+        return containers;
+    }
+
+
     public async Task<string> CreateContainerAsync(
         string name,
         string image,
@@ -147,6 +211,71 @@ public sealed class DockerEngineClient : IDisposable
             $"/containers/{Uri.EscapeDataString(containerId)}/start",
             content: null,
             cancellationToken);
+
+        await EnsureSuccessAsync(response, cancellationToken);
+    }
+
+    public async Task<bool> IsContainerRunningAsync(
+        string containerId,
+        CancellationToken cancellationToken = default)
+    {
+        using var response = await _httpClient.GetAsync(
+            $"/containers/{Uri.EscapeDataString(containerId)}/json",
+            cancellationToken);
+
+        // A missing container is no longer running.
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+
+        await EnsureSuccessAsync(response, cancellationToken);
+
+        await using var stream = await response.Content
+            .ReadAsStreamAsync(cancellationToken);
+
+        using var document = await JsonDocument.ParseAsync(
+            stream,
+            cancellationToken: cancellationToken);
+
+        return document.RootElement
+            .GetProperty("State")
+            .GetProperty("Running")
+            .GetBoolean();
+    }
+
+    public async Task StopContainerAsync(
+        string containerId,
+        CancellationToken cancellationToken = default)
+    {
+        using var response = await _httpClient.PostAsync(
+            $"/containers/{Uri.EscapeDataString(containerId)}/stop?t=5",
+            content: null,
+            cancellationToken);
+
+        // Docker returns 304 when the container is already stopped.
+        if (response.StatusCode == HttpStatusCode.NotModified ||
+            response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return;
+        }
+
+        await EnsureSuccessAsync(response, cancellationToken);
+    }
+
+    public async Task RemoveContainerAsync(
+        string containerId,
+        CancellationToken cancellationToken = default)
+    {
+        using var response = await _httpClient.DeleteAsync(
+            $"/containers/{Uri.EscapeDataString(containerId)}",
+            cancellationToken);
+
+        // Cleanup should be safe to call more than once.
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return;
+        }
 
         await EnsureSuccessAsync(response, cancellationToken);
     }
