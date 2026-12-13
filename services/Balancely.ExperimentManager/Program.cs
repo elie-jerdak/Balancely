@@ -9,7 +9,7 @@ builder.Services.AddHostedService<ExperimentSessionCleanupService>();
 
 // Experiment execution.
 builder.Services.AddSingleton<ExperimentExecutionService>();
-
+builder.Services.AddSingleton<DockerEngineClient>();
 builder.Services.AddHealthChecks();
 
 var app = builder.Build();
@@ -111,6 +111,74 @@ app.MapPost(
             status = session.Status
         });
     });
+
+// Verify Docker Engine connectivity.
+var dockerClient = app.Services.GetRequiredService<DockerEngineClient>();
+
+try
+{
+    var dockerInfo = await dockerClient.GetInfoAsync();
+
+    app.Logger.LogInformation(
+        "Connected to Docker Engine. Version: {Version}, API: {ApiVersion}, OS: {OS}, Architecture: {Architecture}",
+        dockerInfo.Version,
+        dockerInfo.ApiVersion,
+        dockerInfo.OperatingSystem,
+        dockerInfo.Architecture);
+}
+catch (Exception exception)
+{
+    app.Logger.LogError(
+        exception,
+        "Could not connect to Docker Engine.");
+}
+
+
+app.MapPost("/api/docker/test-k6", async (
+    DockerEngineClient dockerClient,
+    CancellationToken cancellationToken) =>
+{
+    var containerName = $"balancely-k6-test-{Guid.NewGuid():N}";
+
+    try
+    {
+        var containerId = await dockerClient.CreateContainerAsync(
+            name: containerName,
+            image: "balancely-k6-runner:1.0",
+            command: new[] { "run", "/scripts/load-test.js" },
+            environment: new[] { "BASE_URL=http://nginx" },
+            networkName: "balancely_balancely-network",
+            labels: new Dictionary<string, string>
+            {
+                ["app"] = "balancely",
+                ["purpose"] = "docker-integration-test"
+            },
+            cancellationToken: cancellationToken);
+
+        await dockerClient.StartContainerAsync(
+            containerId,
+            cancellationToken);
+
+        return Results.Ok(new
+        {
+            message = "k6 container created and started.",
+            containerId,
+            containerName
+        });
+    }
+    catch (Exception exception)
+    {
+        app.Logger.LogError(
+            exception,
+            "Failed to start the k6 test container.");
+
+        return Results.Problem(
+            title: "Could not start k6 container.",
+            detail: exception.Message,
+            statusCode: 500);
+    }
+});
+
 
 app.Run();
 
