@@ -1,0 +1,130 @@
+services:
+
+  backend-1:
+    build:
+      context: ./services/Balancely.Backend
+      dockerfile: Dockerfile
+    container_name: balancely-backend-1
+    environment:
+      BACKEND_ID: backend-1
+    restart: unless-stopped
+    networks:
+      - balancely-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  backend-2:
+    build:
+      context: ./services/Balancely.Backend
+      dockerfile: Dockerfile
+    container_name: balancely-backend-2
+    environment:
+      BACKEND_ID: backend-2
+    restart: unless-stopped
+    networks:
+      - balancely-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  backend-3:
+    build:
+      context: ./services/Balancely.Backend
+      dockerfile: Dockerfile
+    container_name: balancely-backend-3
+    environment:
+      BACKEND_ID: backend-3
+    restart: unless-stopped
+    networks:
+      - balancely-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+
+  nginx:
+    build:
+      context: ./infrastructure/nginx
+      dockerfile: Dockerfile
+    container_name: balancely-nginx
+    ports:
+      - "8081:80"
+    volumes:
+      - ./infrastructure/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./infrastructure/nginx/dynamic:/etc/nginx/dynamic:ro
+    depends_on:
+      backend-1:
+        condition: service_started
+      backend-2:
+        condition: service_started
+      backend-3:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/nginx-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    networks:
+      - balancely-network
+
+  health-manager:
+    build:
+      context: ./services/Balancely.HealthManager
+      dockerfile: Dockerfile
+    container_name: balancely-health-manager
+    environment:
+      ASPNETCORE_URLS: http://+:8080
+      ConnectionStrings__DefaultConnection: ${NEON_CONNECTION_STRING:?NEON_CONNECTION_STRING is required}
+    volumes:
+      - ./infrastructure/nginx/dynamic:/shared
+    depends_on:
+      backend-1:
+        condition: service_started
+      backend-2:
+        condition: service_started
+      backend-3:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - balancely-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+
+  experiment-manager:
+    build:
+      context: ./services/Balancely.ExperimentManager
+      dockerfile: Dockerfile
+    container_name: balancely-experiment-manager
+    environment:
+      ASPNETCORE_URLS: http://+:8080
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+    networks:
+      - balancely-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+networks:
+  balancely-network:
+    driver: bridge
